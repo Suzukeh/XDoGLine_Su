@@ -14,6 +14,27 @@ GitHub リポジトリ: https://github.com/Suzukeh/XDoGLine_Su
 
 AviUtl2 の「加工」メニューに `XDoGLine_Su` として表示されます。
 
+## 使用例
+
+実際のシェーダー出力による比較です（左から順に適用結果）。
+
+| 元画像 | `@XDoG`（標準） |
+| :---: | :---: |
+| ![元画像](docs/images/example_original.jpg) | ![XDoG 標準](docs/images/example_xdog.png) |
+
+| `@FDoG`（標準・流れに沿った線画） | `@FDoG`（背景=元画像に重ねる・イラスト調） |
+| :---: | :---: |
+| ![FDoG 標準](docs/images/example_fdog.png) | ![FDoG 元画像に重ねる](docs/images/example_fdog_overlay.png) |
+
+- **`@XDoG`（標準）**: `線の太さ=1.2`, `ぼかし比率k=1.6`, `エッジ強調p=20.0`, `しきい値=0.55`, `ソフトさ=10.0`, `背景=背景色(紙)`
+  - 細かいディテールや質感を含めた版画・ペン画調の輪郭を 2 パスで軽量に描画します。
+- **`@FDoG`（標準）**: `線の太さ=1.0`, `ぼかし比率k=1.6`, `エッジ強調p=20.0`, `しきい値=0.55`, `ソフトさ=10.0`, `流れの滑らかさ=2.5`, `線のつながり=3.0`, `追跡ステップ=1.0`, `背景=背景色(紙)`
+  - 構造テンソルの接線場に沿って線を積分するため、ノイズが抑えられ、輪郭が滑らかにつながります。
+- **`@FDoG`（元画像に重ねる）**: `線の太さ=1.0`, `エッジ強調p=18.0`, `しきい値=0.45`, `ソフトさ=12.0`, `流れの滑らかさ=2.5`, `線のつながり=3.5`, `背景=元画像に重ねる`
+  - 元画像の色彩を保ったまま主線を重ね、イラスト・アニメ背景調に仕上げます。
+
+> サンプル画像出典: [Kyoto, Japan (Unsplash UIN-pFfJ7c).jpg](https://commons.wikimedia.org/wiki/File:Kyoto,_Japan_(Unsplash_UIN-pFfJ7c).jpg)（Wikimedia Commons / [CC0 1.0 Universal Public Domain Dedication](https://creativecommons.org/publicdomain/zero/1.0/)）
+
 ## インストール
 
 配布パッケージ `Suzuke.XDoGLine_Su.au2pkg.zip` を AviUtl2 に入れてください。
