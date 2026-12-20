@@ -1,0 +1,10 @@
+XDoGLine_Su v1.0.0
+
+XDoG / FDoG による線画・版画アニメーション効果です。
+AviUtl2 の Script フォルダに @XDoGLine_Su.anm2 をインストールします。
+
+収録エフェクト:
+  ・@XDoG … XDoG (2パス) 輪郭を線画化
+  ・@FDoG … FDoG (5パス) 接線場に沿って線をつなぐ
+
+アニメーション効果「加工 > XDoGLine_Su」として追加できます。

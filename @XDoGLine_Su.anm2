@@ -1,0 +1,683 @@
+@XDoG
+--information:XDoGLine_Su (XDoG) v1.0.0 by Suzuke
+--label:加工\XDoGLine_Su
+--[[
+    XDoG (Extended Difference of Gaussians) による線画・版画風フィルタ。
+
+    [処理]
+      1. 元画像の輝度を水平方向に σe と kσe の 2 つのガウシアンでぼかす
+      2. 垂直方向にも同じ 2 つのガウシアンを畳み込み、
+         S = (1 + p) G1 - p G2 を求める
+      3. S をしきい値処理して線の強さ T を求め、線の色・背景色と合成する
+
+    [注意]
+      ・画像バッファは乗算済みαなので、輝度はストレート色に戻してから求める。
+      ・透明画素の黒 (0) が滲んで偽エッジにならないよう、ガウシアンは
+        アルファ重み付き正規化を行っている。
+      ・XDoG は暗い平坦部もしきい値未満だと線になる。「しきい値」を下げるか
+        「エッジ強調 p」を調整して使い分ける。
+]]
+--group:輪郭・線画,true
+--track@sigma:線の太さ,0.2,10.0,1.2,0.01
+--track@k_ratio:ぼかし比率k,1.1,5.0,1.6,0.01
+--track@sharpness:エッジ強調p,0.0,100.0,20.0,0.1
+--track@epsilon:しきい値,0.0,1.0,0.55,0.001
+--track@phi:ソフトさ,0.1,100.0,10.0,0.1
+--select@thresh_mode:しきい値方式=0,標準(XDoG)=0,スムーズ(tanh)=1,ハード(2値)=2
+--check@invert:白黒反転,false
+--group:
+
+--group:色・合成,true
+--color@line_col:線の色,0x1a1a1a
+--select@bg_mode:背景=0,背景色(紙)=0,透明(線のみ)=1,元画像に重ねる=2
+--color@bg_col:背景色,0xf7f5f0
+--track@blend:元画像と合成,0,100,0,0.1
+--group:
+
+--[[pixelshader@ps_xdog_blur_h_Su:
+Texture2D tex_src : register(t0);
+SamplerState smp : register(s0);
+
+cbuffer constant0 : register(b0) {
+    float sigma;    // σe
+    float k_ratio;  // ぼかし比率 k
+    float width;    // 画像幅
+    float height;   // 画像高さ
+};
+
+static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+// 水平方向に σe と kσe のガウシアンを同時に計算する。
+// - 画像バッファは乗算済みαなので、輝度はストレート色に戻してから求める。
+// - 透明画素の黒 (0) が滲んで偽エッジにならないよう、α を重みに加えた
+//   重み付き正規化を行う。
+// - 半径は 3σ とし、最大 24px に制限する（XDoG 名の衝突防止のため _Su 付き）。
+// - 出力: (G1_h, G2_h, 中心のα, 1)
+float4 ps_xdog_blur_h_Su(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float sig1 = max(sigma, 0.05);
+    float sig2 = max(sigma * max(k_ratio, 1.01), 0.05);
+    int radius = (int)min(ceil(max(sig1, sig2) * 3.0), 24.0);
+    float2 texel = float2(1.0 / max(width, 1.0), 1.0 / max(height, 1.0));
+
+    float sum1 = 0.0;
+    float sum2 = 0.0;
+    float wsum1 = 0.0;
+    float wsum2 = 0.0;
+
+    [loop]
+    for (int i = -radius; i <= radius; i++) {
+        float fi = (float)i;
+        float4 s = tex_src.Sample(smp, float2(uv.x + fi * texel.x, uv.y));
+        float a = saturate(s.a);
+        float3 rgb = (s.a > 1e-4) ? s.rgb / s.a : float3(0.0, 0.0, 0.0);
+        float lum = dot(rgb, LUMA);
+
+        float d = fi * fi;
+        float w1 = exp(-d / (2.0 * sig1 * sig1));
+        float w2 = exp(-d / (2.0 * sig2 * sig2));
+
+        sum1 += lum * w1 * a;
+        sum2 += lum * w2 * a;
+        wsum1 += w1 * a;
+        wsum2 += w2 * a;
+    }
+
+    float g1 = (wsum1 > 1e-5) ? sum1 / wsum1 : 0.0;
+    float g2 = (wsum2 > 1e-5) ? sum2 / wsum2 : 0.0;
+    float4 center = tex_src.Sample(smp, uv);
+    return float4(g1, g2, center.a, 1.0);
+}
+]]
+
+--[[pixelshader@ps_xdog_final_Su:
+Texture2D tex_blur : register(t0);
+Texture2D tex_src : register(t1);
+SamplerState smp : register(s0);
+
+cbuffer constant0 : register(b0) {
+    float sigma;        // σe
+    float k_ratio;      // ぼかし比率 k
+    float sharpness;    // エッジ強調 p
+    float epsilon;      // しきい値
+    float phi;          // ソフトさ
+    float thresh_mode;  // 0=標準, 1=スムーズ, 2=ハード
+    float invert;       // 1 で白黒反転
+    float blend;        // 元画像とのブレンド (0..1)
+    float3 line_col;    // 線の色（ストレート）
+    float pad0;
+    float3 bg_col;      // 背景色（ストレート）
+    float pad1;
+    float width;        // 画像幅
+    float height;       // 画像高さ
+    float bg_mode;      // 0=背景色, 1=透明, 2=元画像に重ねる
+    float pad2;
+};
+
+static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+// XDoG のしきい値処理。S から線の強さ T (0..1) を返す。
+//   mode 0: 標準 XDoG ... S >= ε は 1、それ未満は 1 + tanh(φ(S-ε))
+//   mode 1: スムーズ  ... 0.5 + 0.5 tanh(φ(S-ε))
+//   mode 2: ハード    ... 2 値
+float eval_threshold(float s) {
+    float t;
+    if (thresh_mode < 0.5) {
+        t = (s >= epsilon) ? 1.0 : 1.0 + tanh(phi * (s - epsilon));
+    } else if (thresh_mode < 1.5) {
+        t = 0.5 + 0.5 * tanh(phi * (s - epsilon));
+    } else {
+        t = (s >= epsilon) ? 1.0 : 0.0;
+    }
+    return saturate(t);
+}
+
+float4 ps_xdog_final_Su(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float sig1 = max(sigma, 0.05);
+    float sig2 = max(sigma * max(k_ratio, 1.01), 0.05);
+    int radius = (int)min(ceil(max(sig1, sig2) * 3.0), 24.0);
+    float2 texel = float2(1.0 / max(width, 1.0), 1.0 / max(height, 1.0));
+
+    // 垂直方向の畳み込み。Pass 1 が保存した α で重み付き正規化する。
+    float sum1 = 0.0;
+    float sum2 = 0.0;
+    float wsum1 = 0.0;
+    float wsum2 = 0.0;
+    [loop]
+    for (int i = -radius; i <= radius; i++) {
+        float fi = (float)i;
+        float4 bl = tex_blur.Sample(smp, float2(uv.x, uv.y + fi * texel.y));
+        float a = saturate(bl.b);
+        float d = fi * fi;
+        float w1 = exp(-d / (2.0 * sig1 * sig1));
+        float w2 = exp(-d / (2.0 * sig2 * sig2));
+        sum1 += bl.r * w1 * a;
+        sum2 += bl.g * w2 * a;
+        wsum1 += w1 * a;
+        wsum2 += w2 * a;
+    }
+    float g1 = (wsum1 > 1e-5) ? sum1 / wsum1 : 0.0;
+    float g2 = (wsum2 > 1e-5) ? sum2 / wsum2 : 0.0;
+
+    // XDoG 応答
+    float s = (1.0 + sharpness) * g1 - sharpness * g2;
+    float t = eval_threshold(s);
+    // ink=1 が線。invert では線と地を反転する。
+    float ink = (invert > 0.5) ? t : (1.0 - t);
+
+    // 元画像（乗算済みα）を読み、ストレート色に戻す。
+    float4 sc = tex_src.Sample(smp, uv);
+    float src_a = saturate(sc.a);
+    float3 src_rgb = (sc.a > 1e-4) ? sc.rgb / sc.a : float3(0.0, 0.0, 0.0);
+
+    // 背景モード:
+    //   0 = 背景色(紙) / 1 = 透明(線のみ) / 2 = 元画像に重ねる
+    // 背景色モードの α は元画像の α に従う（透明部分は透明のまま）。
+    float3 out_rgb;
+    float out_a;
+    if (bg_mode < 0.5) {
+        out_rgb = lerp(bg_col, line_col, ink);
+        out_a = src_a;
+    } else if (bg_mode < 1.5) {
+        out_rgb = line_col;
+        out_a = ink * src_a;
+    } else {
+        out_rgb = lerp(src_rgb, line_col, ink);
+        out_a = src_a;
+    }
+
+    // 元画像とのブレンド（0..1）
+    float mixb = saturate(blend);
+    out_rgb = lerp(out_rgb, src_rgb, mixb);
+    out_a = saturate(lerp(out_a, src_a, mixb));
+
+    // 乗算済みαで返す
+    return float4(out_rgb * out_a, out_a);
+}
+]]
+
+local w, h = obj.w, obj.h
+if w <= 0 or h <= 0 then return end
+
+-- キャッシュバッファ名（他スクリプトと衝突しないよう _Su 付き）
+local src_name = "cache:XDoG_Su_src"
+local blur_name = "cache:XDoG_Su_blur"
+
+-- 元画像を退避（後段の背景合成・ブレンド・α 参照で使う）
+obj.copybuffer(src_name, "object")
+
+local sig = math.max(sigma, 0.05)
+local k = math.max(k_ratio, 1.01)
+
+-- Pass 1: 水平方向に σe と kσe のガウシアンを同時計算
+obj.clearbuffer(blur_name, w, h)
+obj.pixelshader("ps_xdog_blur_h_Su", blur_name, { src_name }, { sig, k, w, h }, "copy", "clamp")
+
+-- 線の色・背景色を 0..1 の RGB に分解
+local lr = math.floor(line_col / 65536) % 256 / 255.0
+local lg = math.floor(line_col / 256) % 256 / 255.0
+local lb = line_col % 256 / 255.0
+local br = math.floor(bg_col / 65536) % 256 / 255.0
+local bg = math.floor(bg_col / 256) % 256 / 255.0
+local bb = bg_col % 256 / 255.0
+
+local inv = invert and 1.0 or 0.0
+local mode = thresh_mode or 0
+local bm = bg_mode or 0
+local bl = math.max(0.0, math.min(1.0, blend / 100.0))
+
+-- Pass 2: 垂直方向の畳み込み、XDoG しきい値処理、背景・元画像合成
+local constants = {
+    sig, k, sharpness, epsilon, phi, mode, inv, bl,
+    lr, lg, lb, 0.0,
+    br, bg, bb, 0.0,
+    w, h, bm, 0.0,
+}
+obj.pixelshader("ps_xdog_final_Su", "object", { blur_name, src_name }, constants, "copy", "clamp")
+
+
+@FDoG
+--information:XDoGLine_Su (FDoG) v1.0.0 by Suzuke
+--label:加工\XDoGLine_Su
+--[[
+    FDoG (Flow-based Difference of Gaussians) による線画・版画風フィルタ。
+    Kang らの FDoG（構造テンソルによる接線場 + 法線方向の DoG + 接線方向の
+    LIC 積分）を参考に、AviUtl2 のピクセルシェーダー 5 パスで実装。
+
+    [処理]
+      1. 3x3 Sobel で輝度勾配を求め、構造テンソル (E, F, G) を作る
+      2. 構造テンソルを σc でガウス平滑化する
+      3. 固有値から接線ベクトル t を求める（接線場 ETF）
+      4. 法線 n = (-ty, tx) 方向に 2 重ガウシアンを計算し
+         H = (1 + p) G1 - p G2 を求める
+      5. 中心から接線場に沿って正・負の両方向に H を積分し（LIC）、
+         しきい値処理・背景合成・元画像ブレンドを行う
+
+    [注意]
+      ・画像バッファは乗算済みαなので、輝度はストレート色に戻してから求める。
+      ・透明画素は中心の輝度で埋め、アルファ重み付き正規化を行うことで
+        透明領域の黒 (0) が滲んで偽エッジになるのを防いでいる。
+]]
+--group:輪郭・線画,true
+--track@sigma_e:線の太さ,0.2,8.0,1.0,0.01
+--track@k_ratio:ぼかし比率k,1.1,5.0,1.6,0.01
+--track@sharpness:エッジ強調p,0.0,100.0,20.0,0.1
+--track@epsilon:しきい値,0.0,1.0,0.55,0.001
+--track@phi:ソフトさ,0.1,100.0,10.0,0.1
+--select@thresh_mode:しきい値方式=0,標準(XDoG)=0,スムーズ(tanh)=1,ハード(2値)=2
+--check@invert:白黒反転,false
+--group:
+
+--group:流れ場(FDoG),true
+--track@sigma_c:流れの滑らかさ,0.5,12.0,2.5,0.01
+--track@sigma_m:線のつながり,0.5,15.0,3.0,0.01
+--track@step_size:追跡ステップ,0.5,2.0,1.0,0.05
+--group:
+
+--group:色・合成,true
+--color@line_col:線の色,0x1a1a1a
+--select@bg_mode:背景=0,背景色(紙)=0,透明(線のみ)=1,元画像に重ねる=2
+--color@bg_col:背景色,0xf7f5f0
+--track@blend:元画像と合成,0,100,0,0.1
+--group:
+
+--[[pixelshader@ps_fdog_st_Su:
+Texture2D tex_src : register(t0);
+SamplerState smp : register(s0);
+
+cbuffer constant0 : register(b0) {
+    float width;    // 画像幅
+    float height;   // 画像高さ
+    float pad0;
+    float pad1;
+};
+
+static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+// 透明画素は中心の輝度で埋める。こうすると透明境界の黒 (0) が
+// 勾配として現れず、不透明な絵柄の内部エッジだけを拾える。
+float sample_lum(float2 p, float fallback) {
+    float4 s = tex_src.Sample(smp, p);
+    return (s.a > 1e-4) ? dot(s.rgb / s.a, LUMA) : fallback;
+}
+
+// 3x3 Sobel で輝度勾配 (gx, gy) を求め、構造テンソルの成分
+// (gx*gx, gx*gy, gy*gy) を出力する。中心の α を掛けて透明近傍の
+// 寄与を抑える。出力: (E, F, G, α)
+float4 ps_fdog_st_Su(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float2 texel = float2(1.0 / max(width, 1.0), 1.0 / max(height, 1.0));
+    float4 c = tex_src.Sample(smp, uv);
+    float a0 = saturate(c.a);
+    float l0 = (c.a > 1e-4) ? dot(c.rgb / c.a, LUMA) : 0.0;
+
+    float l00 = sample_lum(uv + texel * float2(-1.0, -1.0), l0);
+    float l01 = sample_lum(uv + texel * float2( 0.0, -1.0), l0);
+    float l02 = sample_lum(uv + texel * float2( 1.0, -1.0), l0);
+    float l10 = sample_lum(uv + texel * float2(-1.0,  0.0), l0);
+    float l12 = sample_lum(uv + texel * float2( 1.0,  0.0), l0);
+    float l20 = sample_lum(uv + texel * float2(-1.0,  1.0), l0);
+    float l21 = sample_lum(uv + texel * float2( 0.0,  1.0), l0);
+    float l22 = sample_lum(uv + texel * float2( 1.0,  1.0), l0);
+
+    float gx = ((l02 + 2.0 * l12 + l22) - (l00 + 2.0 * l10 + l20)) * 0.125;
+    float gy = ((l20 + 2.0 * l21 + l22) - (l00 + 2.0 * l01 + l02)) * 0.125;
+    gx *= a0;
+    gy *= a0;
+
+    return float4(gx * gx, gx * gy, gy * gy, a0);
+}
+]]
+
+--[[pixelshader@ps_fdog_st_blur_h_Su:
+Texture2D tex_st : register(t0);
+SamplerState smp : register(s0);
+
+cbuffer constant0 : register(b0) {
+    float sigma_c;  // 流れの滑らかさ σc
+    float width;    // 画像幅
+    float height;   // 画像高さ
+    float pad0;
+};
+
+// 構造テンソル (E, F, G) を水平方向に σc でガウス平滑化する。
+// α で重み付き正規化し、透明領域の影響を抑える。半径は最大 24px。
+// 出力: (E, F, G, 中心のα)
+float4 ps_fdog_st_blur_h_Su(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float sig = max(sigma_c, 0.05);
+    int radius = (int)min(ceil(sig * 3.0), 24.0);
+    float texel_x = 1.0 / max(width, 1.0);
+
+    float sum_e = 0.0;
+    float sum_f = 0.0;
+    float sum_g = 0.0;
+    float wsum = 0.0;
+
+    [loop]
+    for (int i = -radius; i <= radius; i++) {
+        float fi = (float)i;
+        float4 s = tex_st.Sample(smp, float2(uv.x + fi * texel_x, uv.y));
+        float a = saturate(s.a);
+        float w = exp(-(fi * fi) / (2.0 * sig * sig)) * a;
+        sum_e += s.r * w;
+        sum_f += s.g * w;
+        sum_g += s.b * w;
+        wsum += w;
+    }
+
+    float e = (wsum > 1e-5) ? sum_e / wsum : 0.0;
+    float f = (wsum > 1e-5) ? sum_f / wsum : 0.0;
+    float g = (wsum > 1e-5) ? sum_g / wsum : 0.0;
+    float4 center = tex_st.Sample(smp, uv);
+    return float4(e, f, g, center.a);
+}
+]]
+
+--[[pixelshader@ps_fdog_st_blur_v_Su:
+Texture2D tex_st : register(t0);
+Texture2D tex_src : register(t1);
+SamplerState smp : register(s0);
+
+cbuffer constant0 : register(b0) {
+    float sigma_c;  // 流れの滑らかさ σc
+    float width;    // 画像幅
+    float height;   // 画像高さ
+    float pad0;
+};
+
+static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+// 垂直方向に σc で平滑化した構造テンソルから固有値 λ1 を求め、
+// 最小固有値側の固有ベクトル（エッジに沿う接線）を返す。
+// 接線は (λ1 - E, -F) を正規化したもの。ノルムが極小なら (1, 0)。
+// 出力: (tx, ty, 中心輝度, 中心α)
+float4 ps_fdog_st_blur_v_Su(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float sig = max(sigma_c, 0.05);
+    int radius = (int)min(ceil(sig * 3.0), 24.0);
+    float texel_y = 1.0 / max(height, 1.0);
+
+    float sum_e = 0.0;
+    float sum_f = 0.0;
+    float sum_g = 0.0;
+    float wsum = 0.0;
+
+    [loop]
+    for (int i = -radius; i <= radius; i++) {
+        float fi = (float)i;
+        float4 s = tex_st.Sample(smp, float2(uv.x, uv.y + fi * texel_y));
+        float a = saturate(s.a);
+        float w = exp(-(fi * fi) / (2.0 * sig * sig)) * a;
+        sum_e += s.r * w;
+        sum_f += s.g * w;
+        sum_g += s.b * w;
+        wsum += w;
+    }
+
+    float e = (wsum > 1e-5) ? sum_e / wsum : 0.0;
+    float f = (wsum > 1e-5) ? sum_f / wsum : 0.0;
+    float g = (wsum > 1e-5) ? sum_g / wsum : 0.0;
+
+    float diff = e - g;
+    float disc = sqrt(max(diff * diff + 4.0 * f * f, 0.0));
+    float lambda1 = 0.5 * (e + g + disc);
+
+    float2 t = (e >= g) ? float2(-f, lambda1 - g) : float2(lambda1 - e, -f);
+    float tl = length(t);
+    t = (tl > 1e-6) ? t / tl : float2(1.0, 0.0);
+
+    float4 sc = tex_src.Sample(smp, uv);
+    float a0 = saturate(sc.a);
+    float lum = (sc.a > 1e-4) ? dot(sc.rgb / sc.a, LUMA) : 0.0;
+    return float4(t.x, t.y, lum, a0);
+}
+]]
+
+--[[pixelshader@ps_fdog_dog_Su:
+Texture2D tex_etf : register(t0);
+SamplerState smp : register(s0);
+
+cbuffer constant0 : register(b0) {
+    float sigma_e;   // σe
+    float k_ratio;   // ぼかし比率 k
+    float sharpness; // エッジ強調 p
+    float width;     // 画像幅
+    float height;    // 画像高さ
+    float pad0;
+    float pad1;
+    float pad2;
+};
+
+// 接線 (tx, ty) の法線 n = (-ty, tx) 方向に 1D の 2 重ガウシアン
+// （σe と kσe）を計算し、H = (1 + p) G1 - p G2 を求める。
+// α 重み付き正規化、半径は最大 24px。
+// 出力: (H, tx, ty, 中心α)
+float4 ps_fdog_dog_Su(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float sig1 = max(sigma_e, 0.05);
+    float sig2 = max(sigma_e * max(k_ratio, 1.01), 0.05);
+    int radius = (int)min(ceil(max(sig1, sig2) * 3.0), 24.0);
+    float2 texel = float2(1.0 / max(width, 1.0), 1.0 / max(height, 1.0));
+
+    float4 c = tex_etf.Sample(smp, uv);
+    float2 t = c.xy;
+    float tl = length(t);
+    t = (tl > 1e-6) ? t / tl : float2(1.0, 0.0);
+    float2 n = float2(-t.y, t.x);
+    float2 step_uv = n * texel;
+
+    float sum1 = 0.0;
+    float sum2 = 0.0;
+    float wsum1 = 0.0;
+    float wsum2 = 0.0;
+    [loop]
+    for (int i = -radius; i <= radius; i++) {
+        float fi = (float)i;
+        float4 s = tex_etf.Sample(smp, uv + step_uv * fi);
+        float a = saturate(s.w);
+        float d = fi * fi;
+        float w1 = exp(-d / (2.0 * sig1 * sig1));
+        float w2 = exp(-d / (2.0 * sig2 * sig2));
+        sum1 += s.z * w1 * a;
+        sum2 += s.z * w2 * a;
+        wsum1 += w1 * a;
+        wsum2 += w2 * a;
+    }
+
+    float g1 = (wsum1 > 1e-5) ? sum1 / wsum1 : 0.0;
+    float g2 = (wsum2 > 1e-5) ? sum2 / wsum2 : 0.0;
+    float h = (1.0 + sharpness) * g1 - sharpness * g2;
+    return float4(h, t.x, t.y, saturate(c.w));
+}
+]]
+
+--[[pixelshader@ps_fdog_lic_Su:
+Texture2D tex_dog : register(t0);
+Texture2D tex_src : register(t1);
+SamplerState smp : register(s0);
+
+cbuffer constant0 : register(b0) {
+    float sigma_m;      // 線のつながり σm
+    float step_size;    // 追跡ステップ（px）
+    float epsilon;      // しきい値
+    float phi;          // ソフトさ
+    float thresh_mode;  // 0=標準, 1=スムーズ, 2=ハード
+    float invert;       // 1 で白黒反転
+    float blend;        // 元画像とのブレンド (0..1)
+    float pad0;
+    float3 line_col;    // 線の色（ストレート）
+    float pad1;
+    float3 bg_col;      // 背景色（ストレート）
+    float pad2;
+    float width;        // 画像幅
+    float height;       // 画像高さ
+    float bg_mode;      // 0=背景色, 1=透明, 2=元画像に重ねる
+    float pad3;
+};
+
+static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+// しきい値処理。H から線の強さ T (0..1) を返す。
+//   mode 0: 標準 XDoG ... H >= ε は 1、それ未満は 1 + tanh(φ(H-ε))
+//   mode 1: スムーズ  ... 0.5 + 0.5 tanh(φ(H-ε))
+//   mode 2: ハード    ... 2 値
+float eval_threshold(float h) {
+    float t;
+    if (thresh_mode < 0.5) {
+        t = (h >= epsilon) ? 1.0 : 1.0 + tanh(phi * (h - epsilon));
+    } else if (thresh_mode < 1.5) {
+        t = 0.5 + 0.5 * tanh(phi * (h - epsilon));
+    } else {
+        t = (h >= epsilon) ? 1.0 : 0.0;
+    }
+    return saturate(t);
+}
+
+// 中心から接線場に沿って正・負の両方向に追跡し、H をガウス重みで積分する。
+// 各ステップで接線の向きが進む向きと逆なら符号を反転して一貫性を保つ。
+// 最後に XDoG と同じしきい値処理・背景合成・元画像ブレンドを行う。
+float4 ps_fdog_lic_Su(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float2 texel = float2(1.0 / max(width, 1.0), 1.0 / max(height, 1.0));
+
+    float4 c = tex_dog.Sample(smp, uv);
+    float a0 = saturate(c.w);
+    float2 t0 = c.yz;
+    float tl0 = length(t0);
+    t0 = (tl0 > 1e-6) ? t0 / tl0 : float2(1.0, 0.0);
+
+    float sig_m = max(sigma_m, 0.05);
+    float step_px = max(step_size, 0.05);
+    // 追跡ステップ数は 3σm の範囲を上限 48 ステップで打ち切る。
+    int nsteps = (int)min(ceil(3.0 * sig_m / step_px), 48.0);
+
+    float sum = c.x * a0;
+    float wsum = a0;
+
+    // 正方向（break を含む動的ループなので SampleLevel を使う）
+    float2 dir = t0;
+    float2 p = uv;
+    [loop]
+    for (int k1 = 1; k1 <= nsteps; k1++) {
+        float s1 = (float)k1 * step_px;
+        float w1 = exp(-(s1 * s1) / (2.0 * sig_m * sig_m));
+        p += dir * (step_px * texel);
+        float4 d1 = tex_dog.SampleLevel(smp, p, 0);
+        float2 t1 = d1.yz;
+        float tl1 = length(t1);
+        if (tl1 < 1e-6) { break; }
+        t1 = t1 / tl1;
+        if (dot(t1, dir) < 0.0) { t1 = -t1; }
+        dir = t1;
+        float a1 = saturate(d1.w);
+        sum += d1.x * w1 * a1;
+        wsum += w1 * a1;
+    }
+
+    // 負方向
+    dir = -t0;
+    p = uv;
+    [loop]
+    for (int k2 = 1; k2 <= nsteps; k2++) {
+        float s2 = (float)k2 * step_px;
+        float w2 = exp(-(s2 * s2) / (2.0 * sig_m * sig_m));
+        p += dir * (step_px * texel);
+        float4 d2 = tex_dog.SampleLevel(smp, p, 0);
+        float2 t2 = d2.yz;
+        float tl2 = length(t2);
+        if (tl2 < 1e-6) { break; }
+        t2 = t2 / tl2;
+        if (dot(t2, dir) < 0.0) { t2 = -t2; }
+        dir = t2;
+        float a2 = saturate(d2.w);
+        sum += d2.x * w2 * a2;
+        wsum += w2 * a2;
+    }
+
+    float h = (wsum > 1e-5) ? sum / wsum : 0.0;
+    float tv = eval_threshold(h);
+    // ink=1 が線。invert では線と地を反転する。
+    float ink = (invert > 0.5) ? tv : (1.0 - tv);
+
+    // 元画像（乗算済みα）を読み、ストレート色に戻す。
+    float4 sc = tex_src.Sample(smp, uv);
+    float src_a = saturate(sc.a);
+    float3 src_rgb = (sc.a > 1e-4) ? sc.rgb / sc.a : float3(0.0, 0.0, 0.0);
+
+    // 背景モード:
+    //   0 = 背景色(紙) / 1 = 透明(線のみ) / 2 = 元画像に重ねる
+    // 背景色モードの α は元画像の α に従う（透明部分は透明のまま）。
+    float3 out_rgb;
+    float out_a;
+    if (bg_mode < 0.5) {
+        out_rgb = lerp(bg_col, line_col, ink);
+        out_a = src_a;
+    } else if (bg_mode < 1.5) {
+        out_rgb = line_col;
+        out_a = ink * src_a;
+    } else {
+        out_rgb = lerp(src_rgb, line_col, ink);
+        out_a = src_a;
+    }
+
+    // 元画像とのブレンド（0..1）
+    float mixb = saturate(blend);
+    out_rgb = lerp(out_rgb, src_rgb, mixb);
+    out_a = saturate(lerp(out_a, src_a, mixb));
+
+    // 乗算済みαで返す
+    return float4(out_rgb * out_a, out_a);
+}
+]]
+
+local w, h = obj.w, obj.h
+if w <= 0 or h <= 0 then return end
+
+-- キャッシュバッファ名（他スクリプトと衝突しないよう _Su 付き）
+local src_name = "cache:FDoG_Su_src"
+local st0 = "cache:FDoG_Su_st0"
+local st1 = "cache:FDoG_Su_st1"
+local etf = "cache:FDoG_Su_etf"
+local dog = "cache:FDoG_Su_dog"
+
+-- 元画像を退避（各パスと最終合成で参照する）
+obj.copybuffer(src_name, "object")
+
+local sig_e = math.max(sigma_e, 0.05)
+local k = math.max(k_ratio, 1.01)
+local sig_c = math.max(sigma_c, 0.05)
+local sig_m = math.max(sigma_m, 0.05)
+local step = math.max(step_size, 0.05)
+
+-- Pass 1: 3x3 Sobel で輝度勾配を求め、構造テンソル (E, F, G) を作る
+obj.clearbuffer(st0, w, h)
+obj.pixelshader("ps_fdog_st_Su", st0, { src_name }, { w, h, 0.0, 0.0 }, "copy", "clamp")
+
+-- Pass 2: 構造テンソルを水平方向に σc で平滑化
+obj.clearbuffer(st1, w, h)
+obj.pixelshader("ps_fdog_st_blur_h_Su", st1, { st0 }, { sig_c, w, h, 0.0 }, "copy", "clamp")
+
+-- Pass 3: 垂直方向に平滑化し、固有値から接線場 (tx, ty) を求める
+obj.clearbuffer(etf, w, h)
+obj.pixelshader("ps_fdog_st_blur_v_Su", etf, { st1, src_name }, { sig_c, w, h, 0.0 }, "copy", "clamp")
+
+-- Pass 4: 法線方向の 2 重ガウシアンで DoG 応答 H を求める
+obj.clearbuffer(dog, w, h)
+obj.pixelshader("ps_fdog_dog_Su", dog, { etf }, { sig_e, k, sharpness, w, h, 0.0, 0.0, 0.0 }, "copy", "clamp")
+
+-- 線の色・背景色を 0..1 の RGB に分解
+local lr = math.floor(line_col / 65536) % 256 / 255.0
+local lg = math.floor(line_col / 256) % 256 / 255.0
+local lb = line_col % 256 / 255.0
+local br = math.floor(bg_col / 65536) % 256 / 255.0
+local bg = math.floor(bg_col / 256) % 256 / 255.0
+local bb = bg_col % 256 / 255.0
+
+local inv = invert and 1.0 or 0.0
+local mode = thresh_mode or 0
+local bm = bg_mode or 0
+local bl = math.max(0.0, math.min(1.0, blend / 100.0))
+
+-- Pass 5: 接線方向の LIC 積分、しきい値処理、背景・元画像合成
+local constants = {
+    sig_m, step, epsilon, phi, mode, inv, bl, 0.0,
+    lr, lg, lb, 0.0,
+    br, bg, bb, 0.0,
+    w, h, bm, 0.0,
+}
+obj.pixelshader("ps_fdog_lic_Su", "object", { dog, src_name }, constants, "copy", "clamp")

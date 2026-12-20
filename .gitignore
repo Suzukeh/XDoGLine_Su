@@ -1,0 +1,7 @@
+build/
+__pycache__/
+*.pyc
+*.cso
+*.hlsl
+.DS_Store
+Thumbs.db
