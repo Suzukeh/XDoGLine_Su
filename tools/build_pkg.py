@@ -18,7 +18,7 @@ BUILD_DIR = ROOT / "build"
 ZIP_PATH = BUILD_DIR / "Suzuke.XDoGLine_Su.au2pkg.zip"
 
 AI_DISCLAIMER = (
-    "スクリプトの一部はAIによって作成されています。"
+    "本ソフトウェアの一部または全部はAIによって作成されています。"
     "問題や改善については私の責任感に従い誠実な対応をするつもりですが、"
     "私の能力を超えて対応不能なケースが生じうることをご理解ください。"
 )
