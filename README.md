@@ -20,11 +20,11 @@ AviUtl2 の「加工」メニューに `XDoGLine_Su` として表示されます
 
 ## 使用例
 
-実際のシェーダー出力による比較です（左から順に適用結果）。
+AviUtl2 v2.1.23 実機での出力比較です。
 
 | 元画像 | `@XDoG`（標準） |
 | :---: | :---: |
-| ![元画像](docs/images/example_original.jpg) | ![XDoG 標準](docs/images/example_xdog.png) |
+| ![元画像](docs/images/example_original.png) | ![XDoG 標準](docs/images/example_xdog.png) |
 
 | `@FDoG`（標準・流れに沿った線画） | `@FDoG`（背景=元画像に重ねる・イラスト調） |
 | :---: | :---: |
@@ -108,8 +108,9 @@ AviUtl2 の「加工」メニューに `XDoGLine_Su` として表示されます
 ## 開発・検証
 
 ```powershell
-py tools/verify_script.py   # Lua 構文・実行・cbuffer 整合・fxc コンパイル
-py tools/build_pkg.py       # au2pkg の生成と検証
+py tools/verify_script.py              # Lua 構文・実行・cbuffer 整合・fxc コンパイル
+py tools/verify_and_render_aviutl2.py  # AviUtl2 実機での検証・使用例画像の再生成
+py tools/build_pkg.py                  # au2pkg の生成と検証
 ```
 
 `verify_script.py` は `C:\AviUtl2\luaJIT.dll` と Windows SDK の `fxc.exe` を使います。
