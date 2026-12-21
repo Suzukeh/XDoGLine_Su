@@ -58,6 +58,10 @@ EXPECTED_CACHES = {
         "cache:FDoG_Su_dog",
     ],
 }
+EXPECTED_FAST_OPTIONS = {
+    "XDoG": {"fast_linear": "false", "cutoff_sigma": 3.0},
+    "FDoG": {"fast_linear": "false", "half_st": "false", "cutoff_sigma": 3.0},
+}
 
 FLOAT_TYPES = {"float": 1, "float2": 2, "float3": 3, "float4": 4}
 SHADER_RE = re.compile(r"--\[\[pixelshader@([A-Za-z_][A-Za-z0-9_]*):(.*?)\]\]", re.S)
@@ -450,6 +454,15 @@ def main():
                   + ("" if err is None else f" ({err})"))
 
             params = parse_param_defaults(section_text)
+            for name, expected in EXPECTED_FAST_OPTIONS[sec].items():
+                if name not in params:
+                    raise VerifyError(f"@{sec}: 高速化オプション {name} がない")
+                actual = params[name]
+                if isinstance(expected, str):
+                    ok = actual == expected
+                else:
+                    ok = float(actual) == expected
+                check(ok, f"@{sec}: 高速化オプション {name} の既定値が {expected} (実際 {actual})")
             param_lines = "\n".join(
                 f"{name} = {literal}" for name, literal in params.items()
             )

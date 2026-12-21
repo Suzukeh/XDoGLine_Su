@@ -34,57 +34,131 @@
 --track@blend:元画像と合成,0,100,0,0.1
 --group:
 
+--group:高速化,false
+--check@fast_linear:バイリニア間引き,false
+--track@cutoff_sigma:カーネル半径(σ倍),1.5,3.0,3.0,0.1
+--group:
+
 --[[pixelshader@ps_xdog_blur_h_Su:
 Texture2D tex_src : register(t0);
 SamplerState smp : register(s0);
 
 cbuffer constant0 : register(b0) {
-    float sigma;    // σe
-    float k_ratio;  // ぼかし比率 k
-    float width;    // 画像幅
-    float height;   // 画像高さ
+    float sigma;        // σe
+    float k_ratio;      // ぼかし比率 k
+    float width;        // 画像幅
+    float height;       // 画像高さ
+    float cutoff_sigma; // カーネル半径（σ倍）
+    float fast_linear;  // 1 でバイリニア間引き
+    float pad0;
+    float pad1;
 };
 
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
 // 水平方向に σe と kσe のガウシアンを同時に計算する。
-// - 画像バッファは乗算済みαなので、輝度はストレート色に戻してから求める。
+// - 画像バッファは乗算済みαなので、輝度は乗算済みのまま dot() で扱い、
+//   ループ内の除算をなくす（wsum を α 重み付きにすれば従来と等価）。
 // - 透明画素の黒 (0) が滲んで偽エッジにならないよう、α を重みに加えた
 //   重み付き正規化を行う。
-// - 半径は 3σ とし、最大 24px に制限する（XDoG 名の衝突防止のため _Su 付き）。
+// - 半径は cutoff_sigma σ（既定 3σ）とし、最大 24px に制限する。
 // - 出力: (G1_h, G2_h, 中心のα, 1)
 float4 ps_xdog_blur_h_Su(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float sig1 = max(sigma, 0.05);
     float sig2 = max(sigma * max(k_ratio, 1.01), 0.05);
-    int radius = (int)min(ceil(max(sig1, sig2) * 3.0), 24.0);
+    float cutoff = clamp(cutoff_sigma, 1.5, 3.0);
+    int radius = (int)min(ceil(max(sig1, sig2) * cutoff), 24.0);
     float2 texel = float2(1.0 / max(width, 1.0), 1.0 / max(height, 1.0));
 
-    float sum1 = 0.0;
-    float sum2 = 0.0;
-    float wsum1 = 0.0;
-    float wsum2 = 0.0;
+    // 高速化: 中心画素は 1 回だけサンプルして再利用する。
+    float4 center = tex_src.Sample(smp, uv);
+    float ac = saturate(center.a);
+    float lc = dot(center.rgb, LUMA);
 
-    [loop]
-    for (int i = -radius; i <= radius; i++) {
-        float fi = (float)i;
-        float4 s = tex_src.Sample(smp, float2(uv.x + fi * texel.x, uv.y));
-        float a = saturate(s.a);
-        float3 rgb = (s.a > 1e-4) ? s.rgb / s.a : float3(0.0, 0.0, 0.0);
-        float lum = dot(rgb, LUMA);
+    float sum1 = lc;
+    float sum2 = lc;
+    float wsum1 = ac;
+    float wsum2 = ac;
 
-        float d = fi * fi;
-        float w1 = exp(-d / (2.0 * sig1 * sig1));
-        float w2 = exp(-d / (2.0 * sig2 * sig2));
+    // 高速化: ガウス重みは乗算漸化式で更新し、ループ内の exp() を排除する。
+    //   w(i) = exp(-i^2 / (2σ^2))
+    //   r = exp(-1/σ^2), d = exp(-0.5/σ^2) とすると
+    //   ループ内は g *= d; d *= r; の乗算 2 回だけで w(i) を更新できる。
+    float r1 = exp(-1.0 / (sig1 * sig1));
+    float d1 = exp(-0.5 / (sig1 * sig1));
+    float r2 = exp(-1.0 / (sig2 * sig2));
+    float d2 = exp(-0.5 / (sig2 * sig2));
 
-        sum1 += lum * w1 * a;
-        sum2 += lum * w2 * a;
-        wsum1 += w1 * a;
-        wsum2 += w2 * a;
+    if (fast_linear > 0.5) {
+        // 高速化(オプション): 隣接 2 タップ (i, i+1) をバイリニア 1 回の
+        // サンプルにまとめ、フェッチ回数を約半分にする。
+        // 開始状態は g=w(1), q=w(2)/w(1)。以降 i を 2 ずつ進める。
+        float g1 = d1;
+        float q1 = d1 * r1;
+        float g2 = d2;
+        float q2 = d2 * r2;
+        [loop]
+        for (int i = 1; i <= radius; i += 2) {
+            float w1a = g1;
+            float w2a = g2;
+            float w1 = w1a;
+            float w2 = w2a;
+            float off = (float)i;
+            if (i + 1 <= radius) {
+                float w1b = w1a * q1;
+                float w2b = w2a * q2;
+                // 幅の広い sig2 側のペア重み比でバイリニア位置を決める。
+                w1 = w1a + w1b;
+                w2 = w2a + w2b;
+                off += w2b / (w2a + w2b);
+            }
+            float2 o = float2(off * texel.x, 0.0);
+            // 高速化: ミップマップは使わないので SampleLevel(LOD 0) で読む。
+            float4 sp = tex_src.SampleLevel(smp, uv + o, 0);
+            float4 sm = tex_src.SampleLevel(smp, uv - o, 0);
+            float ap = saturate(sp.a);
+            float am = saturate(sm.a);
+            float lp = dot(sp.rgb, LUMA);
+            float lm = dot(sm.rgb, LUMA);
+            sum1 += (lp + lm) * w1;
+            sum2 += (lp + lm) * w2;
+            wsum1 += (ap + am) * w1;
+            wsum2 += (ap + am) * w2;
+            // 次のペア (i+2, i+3) の重みへ進める。
+            g1 = w1a * q1 * q1 * r1;
+            q1 = q1 * r1 * r1;
+            g2 = w2a * q2 * q2 * r2;
+            q2 = q2 * r2 * r2;
+        }
+    } else {
+        float g1 = 1.0;
+        float g2 = 1.0;
+        float dd1 = d1;
+        float dd2 = d2;
+        [loop]
+        for (int i = 1; i <= radius; i++) {
+            g1 *= dd1;
+            dd1 *= r1;
+            g2 *= dd2;
+            dd2 *= r2;
+            // 高速化: +i と -i を対称ペアでまとめて処理する。
+            float2 o = float2((float)i * texel.x, 0.0);
+            // 高速化: ミップマップは使わないので SampleLevel(LOD 0) で読む。
+            float4 sp = tex_src.SampleLevel(smp, uv + o, 0);
+            float4 sm = tex_src.SampleLevel(smp, uv - o, 0);
+            float ap = saturate(sp.a);
+            float am = saturate(sm.a);
+            float lp = dot(sp.rgb, LUMA);
+            float lm = dot(sm.rgb, LUMA);
+            sum1 += (lp + lm) * g1;
+            sum2 += (lp + lm) * g2;
+            wsum1 += (ap + am) * g1;
+            wsum2 += (ap + am) * g2;
+        }
     }
 
     float g1 = (wsum1 > 1e-5) ? sum1 / wsum1 : 0.0;
     float g2 = (wsum2 > 1e-5) ? sum2 / wsum2 : 0.0;
-    float4 center = tex_src.Sample(smp, uv);
     return float4(g1, g2, center.a, 1.0);
 }
 ]]
@@ -111,6 +185,10 @@ cbuffer constant0 : register(b0) {
     float height;       // 画像高さ
     float bg_mode;      // 0=背景色, 1=透明, 2=元画像に重ねる
     float pad2;
+    float cutoff_sigma; // カーネル半径（σ倍）
+    float fast_linear;  // 1 でバイリニア間引き
+    float pad3;
+    float pad4;
 };
 
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
@@ -134,27 +212,90 @@ float eval_threshold(float s) {
 float4 ps_xdog_final_Su(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float sig1 = max(sigma, 0.05);
     float sig2 = max(sigma * max(k_ratio, 1.01), 0.05);
-    int radius = (int)min(ceil(max(sig1, sig2) * 3.0), 24.0);
+    float cutoff = clamp(cutoff_sigma, 1.5, 3.0);
+    int radius = (int)min(ceil(max(sig1, sig2) * cutoff), 24.0);
     float2 texel = float2(1.0 / max(width, 1.0), 1.0 / max(height, 1.0));
 
-    // 垂直方向の畳み込み。Pass 1 が保存した α で重み付き正規化する。
-    float sum1 = 0.0;
-    float sum2 = 0.0;
-    float wsum1 = 0.0;
-    float wsum2 = 0.0;
-    [loop]
-    for (int i = -radius; i <= radius; i++) {
-        float fi = (float)i;
-        float4 bl = tex_blur.Sample(smp, float2(uv.x, uv.y + fi * texel.y));
-        float a = saturate(bl.b);
-        float d = fi * fi;
-        float w1 = exp(-d / (2.0 * sig1 * sig1));
-        float w2 = exp(-d / (2.0 * sig2 * sig2));
-        sum1 += bl.r * w1 * a;
-        sum2 += bl.g * w2 * a;
-        wsum1 += w1 * a;
-        wsum2 += w2 * a;
+    // 高速化: 中心画素を先に読み、完全透明なら以降の計算をすべて省略する。
+    float4 center = tex_blur.Sample(smp, uv);
+    float a0 = saturate(center.b);
+    if (a0 <= 1e-4) {
+        return float4(0.0, 0.0, 0.0, 0.0);
     }
+
+    float sum1 = center.r * a0;
+    float sum2 = center.g * a0;
+    float wsum1 = a0;
+    float wsum2 = a0;
+
+    // 高速化: ガウス重みは乗算漸化式（ループ内 exp() なし）。
+    float r1 = exp(-1.0 / (sig1 * sig1));
+    float d1 = exp(-0.5 / (sig1 * sig1));
+    float r2 = exp(-1.0 / (sig2 * sig2));
+    float d2 = exp(-0.5 / (sig2 * sig2));
+
+    if (fast_linear > 0.5) {
+        // 高速化(オプション): 隣接 2 タップをバイリニア 1 回にまとめる。
+        float g1 = d1;
+        float q1 = d1 * r1;
+        float g2 = d2;
+        float q2 = d2 * r2;
+        [loop]
+        for (int i = 1; i <= radius; i += 2) {
+            float w1a = g1;
+            float w2a = g2;
+            float w1 = w1a;
+            float w2 = w2a;
+            float off = (float)i;
+            if (i + 1 <= radius) {
+                float w1b = w1a * q1;
+                float w2b = w2a * q2;
+                w1 = w1a + w1b;
+                w2 = w2a + w2b;
+                off += w2b / (w2a + w2b);
+            }
+            float2 o = float2(0.0, off * texel.y);
+            // 高速化: 早期リターンでループ反復が可変になるため、勾配不要の
+            // SampleLevel(LOD 0) でサンプルする（ミップマップは使わない）。
+            float4 bp = tex_blur.SampleLevel(smp, uv + o, 0);
+            float4 bm = tex_blur.SampleLevel(smp, uv - o, 0);
+            float ap = saturate(bp.b);
+            float am = saturate(bm.b);
+            sum1 += (bp.r * ap + bm.r * am) * w1;
+            sum2 += (bp.g * ap + bm.g * am) * w2;
+            wsum1 += (ap + am) * w1;
+            wsum2 += (ap + am) * w2;
+            g1 = w1a * q1 * q1 * r1;
+            q1 = q1 * r1 * r1;
+            g2 = w2a * q2 * q2 * r2;
+            q2 = q2 * r2 * r2;
+        }
+    } else {
+        float g1 = 1.0;
+        float g2 = 1.0;
+        float dd1 = d1;
+        float dd2 = d2;
+        [loop]
+        for (int i = 1; i <= radius; i++) {
+            g1 *= dd1;
+            dd1 *= r1;
+            g2 *= dd2;
+            dd2 *= r2;
+            // 高速化: +i と -i を対称ペアでまとめて処理する。
+            float2 o = float2(0.0, (float)i * texel.y);
+            // 高速化: 早期リターンでループ反復が可変になるため、勾配不要の
+            // SampleLevel(LOD 0) でサンプルする（ミップマップは使わない）。
+            float4 bp = tex_blur.SampleLevel(smp, uv + o, 0);
+            float4 bm = tex_blur.SampleLevel(smp, uv - o, 0);
+            float ap = saturate(bp.b);
+            float am = saturate(bm.b);
+            sum1 += (bp.r * ap + bm.r * am) * g1;
+            sum2 += (bp.g * ap + bm.g * am) * g2;
+            wsum1 += (ap + am) * g1;
+            wsum2 += (ap + am) * g2;
+        }
+    }
+
     float g1 = (wsum1 > 1e-5) ? sum1 / wsum1 : 0.0;
     float g2 = (wsum2 > 1e-5) ? sum2 / wsum2 : 0.0;
 
@@ -207,10 +348,12 @@ obj.copybuffer(src_name, "object")
 
 local sig = math.max(sigma, 0.05)
 local k = math.max(k_ratio, 1.01)
+local cutoff = math.max(1.5, math.min(3.0, cutoff_sigma or 3.0))
+local fast = fast_linear and 1.0 or 0.0
 
 -- Pass 1: 水平方向に σe と kσe のガウシアンを同時計算
 obj.clearbuffer(blur_name, w, h)
-obj.pixelshader("ps_xdog_blur_h_Su", blur_name, { src_name }, { sig, k, w, h }, "copy", "clamp")
+obj.pixelshader("ps_xdog_blur_h_Su", blur_name, { src_name }, { sig, k, w, h, cutoff, fast, 0.0, 0.0 }, "copy", "clamp")
 
 -- 線の色・背景色を 0..1 の RGB に分解
 local lr = math.floor(line_col / 65536) % 256 / 255.0
@@ -231,6 +374,7 @@ local constants = {
     lr, lg, lb, 0.0,
     br, bg, bb, 0.0,
     w, h, bm, 0.0,
+    cutoff, fast, 0.0, 0.0,
 }
 obj.pixelshader("ps_xdog_final_Su", "object", { blur_name, src_name }, constants, "copy", "clamp")
 
@@ -280,6 +424,12 @@ obj.pixelshader("ps_xdog_final_Su", "object", { blur_name, src_name }, constants
 --track@blend:元画像と合成,0,100,0,0.1
 --group:
 
+--group:高速化,false
+--check@fast_linear:バイリニア間引き,false
+--check@half_st:流れ場を1/2解像度で計算,false
+--track@cutoff_sigma:カーネル半径(σ倍),1.5,3.0,3.0,0.1
+--group:
+
 --[[pixelshader@ps_fdog_st_Su:
 Texture2D tex_src : register(t0);
 SamplerState smp : register(s0);
@@ -307,7 +457,11 @@ float4 ps_fdog_st_Su(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
     float2 texel = float2(1.0 / max(width, 1.0), 1.0 / max(height, 1.0));
     float4 c = tex_src.Sample(smp, uv);
     float a0 = saturate(c.a);
-    float l0 = (c.a > 1e-4) ? dot(c.rgb / c.a, LUMA) : 0.0;
+    // 高速化: 完全透明画素は Sobel の 8 サンプルを行わず即座に返す。
+    if (a0 <= 1e-4) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    float l0 = dot(c.rgb / c.a, LUMA);
 
     float l00 = sample_lum(uv + texel * float2(-1.0, -1.0), l0);
     float l01 = sample_lum(uv + texel * float2( 0.0, -1.0), l0);
@@ -332,10 +486,14 @@ Texture2D tex_st : register(t0);
 SamplerState smp : register(s0);
 
 cbuffer constant0 : register(b0) {
-    float sigma_c;  // 流れの滑らかさ σc
-    float width;    // 画像幅
-    float height;   // 画像高さ
+    float sigma_c;      // 流れの滑らかさ σc（half_st 時は半分の画素単位）
+    float width;        // バッファ幅
+    float height;       // バッファ高さ
     float pad0;
+    float cutoff_sigma; // カーネル半径（σ倍）
+    float fast_linear;  // 1 でバイリニア間引き
+    float pad1;
+    float pad2;
 };
 
 // 構造テンソル (E, F, G) を水平方向に σc でガウス平滑化する。
@@ -343,30 +501,70 @@ cbuffer constant0 : register(b0) {
 // 出力: (E, F, G, 中心のα)
 float4 ps_fdog_st_blur_h_Su(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float sig = max(sigma_c, 0.05);
-    int radius = (int)min(ceil(sig * 3.0), 24.0);
+    float cutoff = clamp(cutoff_sigma, 1.5, 3.0);
+    int radius = (int)min(ceil(sig * cutoff), 24.0);
     float texel_x = 1.0 / max(width, 1.0);
 
-    float sum_e = 0.0;
-    float sum_f = 0.0;
-    float sum_g = 0.0;
-    float wsum = 0.0;
+    float4 center = tex_st.Sample(smp, uv);
+    float ac = saturate(center.a);
+    float sum_e = center.r * ac;
+    float sum_f = center.g * ac;
+    float sum_g = center.b * ac;
+    float wsum = ac;
 
-    [loop]
-    for (int i = -radius; i <= radius; i++) {
-        float fi = (float)i;
-        float4 s = tex_st.Sample(smp, float2(uv.x + fi * texel_x, uv.y));
-        float a = saturate(s.a);
-        float w = exp(-(fi * fi) / (2.0 * sig * sig)) * a;
-        sum_e += s.r * w;
-        sum_f += s.g * w;
-        sum_g += s.b * w;
-        wsum += w;
+    // 高速化: ガウス重みは乗算漸化式（ループ内 exp() なし）。
+    float r = exp(-1.0 / (sig * sig));
+    float d = exp(-0.5 / (sig * sig));
+
+    if (fast_linear > 0.5) {
+        // 高速化(オプション): 隣接 2 タップをバイリニア 1 回にまとめる。
+        float g = d;
+        float q = d * r;
+        [loop]
+        for (int i = 1; i <= radius; i += 2) {
+            float wa = g;
+            float w = wa;
+            float off = (float)i;
+            if (i + 1 <= radius) {
+                float wb = wa * q;
+                w = wa + wb;
+                off += wb / (wa + wb);
+            }
+            float2 o = float2(off * texel_x, 0.0);
+            float4 sp = tex_st.Sample(smp, uv + o);
+            float4 sm = tex_st.Sample(smp, uv - o);
+            float ap = saturate(sp.a);
+            float am = saturate(sm.a);
+            sum_e += (sp.r * ap + sm.r * am) * w;
+            sum_f += (sp.g * ap + sm.g * am) * w;
+            sum_g += (sp.b * ap + sm.b * am) * w;
+            wsum += (ap + am) * w;
+            g = wa * q * q * r;
+            q = q * r * r;
+        }
+    } else {
+        float g = 1.0;
+        float dd = d;
+        [loop]
+        for (int i = 1; i <= radius; i++) {
+            g *= dd;
+            dd *= r;
+            // 高速化: +i と -i を対称ペアでまとめて処理する。
+            float2 o = float2((float)i * texel_x, 0.0);
+            float4 sp = tex_st.Sample(smp, uv + o);
+            float4 sm = tex_st.Sample(smp, uv - o);
+            float ap = saturate(sp.a);
+            float am = saturate(sm.a);
+            sum_e += (sp.r * ap + sm.r * am) * g;
+            sum_f += (sp.g * ap + sm.g * am) * g;
+            sum_g += (sp.b * ap + sm.b * am) * g;
+            wsum += (ap + am) * g;
+        }
     }
 
     float e = (wsum > 1e-5) ? sum_e / wsum : 0.0;
     float f = (wsum > 1e-5) ? sum_f / wsum : 0.0;
     float g = (wsum > 1e-5) ? sum_g / wsum : 0.0;
-    float4 center = tex_st.Sample(smp, uv);
     return float4(e, f, g, center.a);
 }
 ]]
@@ -377,38 +575,81 @@ Texture2D tex_src : register(t1);
 SamplerState smp : register(s0);
 
 cbuffer constant0 : register(b0) {
-    float sigma_c;  // 流れの滑らかさ σc
-    float width;    // 画像幅
-    float height;   // 画像高さ
+    float sigma_c;      // 流れの滑らかさ σc（half_st 時は半分の画素単位）
+    float width;        // バッファ幅
+    float height;       // バッファ高さ
     float pad0;
+    float cutoff_sigma; // カーネル半径（σ倍）
+    float fast_linear;  // 1 でバイリニア間引き
+    float pad1;
+    float pad2;
 };
-
-static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
 // 垂直方向に σc で平滑化した構造テンソルから固有値 λ1 を求め、
 // 最小固有値側の固有ベクトル（エッジに沿う接線）を返す。
 // 接線は (λ1 - E, -F) を正規化したもの。ノルムが極小なら (1, 0)。
-// 出力: (tx, ty, 中心輝度, 中心α)
+// 出力: (tx, ty, 0, 中心α)。輝度は Pass 4 がフル解像度の元画像から読む。
 float4 ps_fdog_st_blur_v_Su(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float sig = max(sigma_c, 0.05);
-    int radius = (int)min(ceil(sig * 3.0), 24.0);
+    float cutoff = clamp(cutoff_sigma, 1.5, 3.0);
+    int radius = (int)min(ceil(sig * cutoff), 24.0);
     float texel_y = 1.0 / max(height, 1.0);
 
-    float sum_e = 0.0;
-    float sum_f = 0.0;
-    float sum_g = 0.0;
-    float wsum = 0.0;
+    float4 center = tex_st.Sample(smp, uv);
+    float ac = saturate(center.a);
+    float sum_e = center.r * ac;
+    float sum_f = center.g * ac;
+    float sum_g = center.b * ac;
+    float wsum = ac;
 
-    [loop]
-    for (int i = -radius; i <= radius; i++) {
-        float fi = (float)i;
-        float4 s = tex_st.Sample(smp, float2(uv.x, uv.y + fi * texel_y));
-        float a = saturate(s.a);
-        float w = exp(-(fi * fi) / (2.0 * sig * sig)) * a;
-        sum_e += s.r * w;
-        sum_f += s.g * w;
-        sum_g += s.b * w;
-        wsum += w;
+    // 高速化: ガウス重みは乗算漸化式（ループ内 exp() なし）。
+    float r = exp(-1.0 / (sig * sig));
+    float d = exp(-0.5 / (sig * sig));
+
+    if (fast_linear > 0.5) {
+        // 高速化(オプション): 隣接 2 タップをバイリニア 1 回にまとめる。
+        float g = d;
+        float q = d * r;
+        [loop]
+        for (int i = 1; i <= radius; i += 2) {
+            float wa = g;
+            float w = wa;
+            float off = (float)i;
+            if (i + 1 <= radius) {
+                float wb = wa * q;
+                w = wa + wb;
+                off += wb / (wa + wb);
+            }
+            float2 o = float2(0.0, off * texel_y);
+            float4 sp = tex_st.Sample(smp, uv + o);
+            float4 sm = tex_st.Sample(smp, uv - o);
+            float ap = saturate(sp.a);
+            float am = saturate(sm.a);
+            sum_e += (sp.r * ap + sm.r * am) * w;
+            sum_f += (sp.g * ap + sm.g * am) * w;
+            sum_g += (sp.b * ap + sm.b * am) * w;
+            wsum += (ap + am) * w;
+            g = wa * q * q * r;
+            q = q * r * r;
+        }
+    } else {
+        float g = 1.0;
+        float dd = d;
+        [loop]
+        for (int i = 1; i <= radius; i++) {
+            g *= dd;
+            dd *= r;
+            // 高速化: +i と -i を対称ペアでまとめて処理する。
+            float2 o = float2(0.0, (float)i * texel_y);
+            float4 sp = tex_st.Sample(smp, uv + o);
+            float4 sm = tex_st.Sample(smp, uv - o);
+            float ap = saturate(sp.a);
+            float am = saturate(sm.a);
+            sum_e += (sp.r * ap + sm.r * am) * g;
+            sum_f += (sp.g * ap + sm.g * am) * g;
+            sum_g += (sp.b * ap + sm.b * am) * g;
+            wsum += (ap + am) * g;
+        }
     }
 
     float e = (wsum > 1e-5) ? sum_e / wsum : 0.0;
@@ -425,65 +666,140 @@ float4 ps_fdog_st_blur_v_Su(float4 pos : SV_Position, float2 uv : TEXCOORD0) : S
 
     float4 sc = tex_src.Sample(smp, uv);
     float a0 = saturate(sc.a);
-    float lum = (sc.a > 1e-4) ? dot(sc.rgb / sc.a, LUMA) : 0.0;
-    return float4(t.x, t.y, lum, a0);
+    return float4(t.x, t.y, 0.0, a0);
 }
 ]]
 
 --[[pixelshader@ps_fdog_dog_Su:
 Texture2D tex_etf : register(t0);
+Texture2D tex_src : register(t1);
 SamplerState smp : register(s0);
 
 cbuffer constant0 : register(b0) {
-    float sigma_e;   // σe
-    float k_ratio;   // ぼかし比率 k
-    float sharpness; // エッジ強調 p
-    float width;     // 画像幅
-    float height;    // 画像高さ
+    float sigma_e;      // σe
+    float k_ratio;      // ぼかし比率 k
+    float sharpness;    // エッジ強調 p
+    float width;        // 出力・元画像の幅（フル解像度）
+    float height;       // 出力・元画像の高さ（フル解像度）
     float pad0;
     float pad1;
     float pad2;
+    float cutoff_sigma; // カーネル半径（σ倍）
+    float fast_linear;  // 1 でバイリニア間引き
+    float pad3;
+    float pad4;
 };
+
+static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
 // 接線 (tx, ty) の法線 n = (-ty, tx) 方向に 1D の 2 重ガウシアン
 // （σe と kσe）を計算し、H = (1 + p) G1 - p G2 を求める。
-// α 重み付き正規化、半径は最大 24px。
+// half_st 時も接線は etf（1/2 解像度）から、輝度・α はフル解像度の
+// 元画像から読むため、線画本体の解像度は落ちない。
 // 出力: (H, tx, ty, 中心α)
 float4 ps_fdog_dog_Su(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float sig1 = max(sigma_e, 0.05);
     float sig2 = max(sigma_e * max(k_ratio, 1.01), 0.05);
-    int radius = (int)min(ceil(max(sig1, sig2) * 3.0), 24.0);
+    float cutoff = clamp(cutoff_sigma, 1.5, 3.0);
+    int radius = (int)min(ceil(max(sig1, sig2) * cutoff), 24.0);
     float2 texel = float2(1.0 / max(width, 1.0), 1.0 / max(height, 1.0));
 
-    float4 c = tex_etf.Sample(smp, uv);
-    float2 t = c.xy;
-    float tl = length(t);
-    t = (tl > 1e-6) ? t / tl : float2(1.0, 0.0);
+    float4 sc = tex_src.Sample(smp, uv);
+    float a0 = saturate(sc.a);
+    // 高速化: 完全透明画素は以降の計算をすべて省略する。
+    if (a0 <= 1e-4) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    float lum0 = dot(sc.rgb, LUMA);
+
+    float4 etf_c = tex_etf.Sample(smp, uv);
+    float2 t = etf_c.xy;
+    float tl2 = dot(t, t);
+    t = (tl2 > 1e-12) ? t * rsqrt(tl2) : float2(1.0, 0.0);
     float2 n = float2(-t.y, t.x);
     float2 step_uv = n * texel;
 
-    float sum1 = 0.0;
-    float sum2 = 0.0;
-    float wsum1 = 0.0;
-    float wsum2 = 0.0;
-    [loop]
-    for (int i = -radius; i <= radius; i++) {
-        float fi = (float)i;
-        float4 s = tex_etf.Sample(smp, uv + step_uv * fi);
-        float a = saturate(s.w);
-        float d = fi * fi;
-        float w1 = exp(-d / (2.0 * sig1 * sig1));
-        float w2 = exp(-d / (2.0 * sig2 * sig2));
-        sum1 += s.z * w1 * a;
-        sum2 += s.z * w2 * a;
-        wsum1 += w1 * a;
-        wsum2 += w2 * a;
+    float sum1 = lum0;
+    float sum2 = lum0;
+    float wsum1 = a0;
+    float wsum2 = a0;
+
+    // 高速化: ガウス重みは乗算漸化式（ループ内 exp() なし）。
+    float r1 = exp(-1.0 / (sig1 * sig1));
+    float d1 = exp(-0.5 / (sig1 * sig1));
+    float r2 = exp(-1.0 / (sig2 * sig2));
+    float d2 = exp(-0.5 / (sig2 * sig2));
+
+    if (fast_linear > 0.5) {
+        // 高速化(オプション): 隣接 2 タップをバイリニア 1 回にまとめる。
+        float g1 = d1;
+        float q1 = d1 * r1;
+        float g2 = d2;
+        float q2 = d2 * r2;
+        [loop]
+        for (int i = 1; i <= radius; i += 2) {
+            float w1a = g1;
+            float w2a = g2;
+            float w1 = w1a;
+            float w2 = w2a;
+            float off = (float)i;
+            if (i + 1 <= radius) {
+                float w1b = w1a * q1;
+                float w2b = w2a * q2;
+                w1 = w1a + w1b;
+                w2 = w2a + w2b;
+                off += w2b / (w2a + w2b);
+            }
+            float2 o = step_uv * off;
+            // 高速化: 早期リターンでループ反復が可変になるため、勾配不要の
+            // SampleLevel(LOD 0) でサンプルする（ミップマップは使わない）。
+            float4 sp = tex_src.SampleLevel(smp, uv + o, 0);
+            float4 sm = tex_src.SampleLevel(smp, uv - o, 0);
+            float ap = saturate(sp.a);
+            float am = saturate(sm.a);
+            float lp = dot(sp.rgb, LUMA);
+            float lm = dot(sm.rgb, LUMA);
+            sum1 += (lp + lm) * w1;
+            sum2 += (lp + lm) * w2;
+            wsum1 += (ap + am) * w1;
+            wsum2 += (ap + am) * w2;
+            g1 = w1a * q1 * q1 * r1;
+            q1 = q1 * r1 * r1;
+            g2 = w2a * q2 * q2 * r2;
+            q2 = q2 * r2 * r2;
+        }
+    } else {
+        float g1 = 1.0;
+        float g2 = 1.0;
+        float dd1 = d1;
+        float dd2 = d2;
+        [loop]
+        for (int i = 1; i <= radius; i++) {
+            g1 *= dd1;
+            dd1 *= r1;
+            g2 *= dd2;
+            dd2 *= r2;
+            // 高速化: +i と -i を対称ペアでまとめて処理する。
+            float2 o = step_uv * (float)i;
+            // 高速化: 早期リターンでループ反復が可変になるため、勾配不要の
+            // SampleLevel(LOD 0) でサンプルする（ミップマップは使わない）。
+            float4 sp = tex_src.SampleLevel(smp, uv + o, 0);
+            float4 sm = tex_src.SampleLevel(smp, uv - o, 0);
+            float ap = saturate(sp.a);
+            float am = saturate(sm.a);
+            float lp = dot(sp.rgb, LUMA);
+            float lm = dot(sm.rgb, LUMA);
+            sum1 += (lp + lm) * g1;
+            sum2 += (lp + lm) * g2;
+            wsum1 += (ap + am) * g1;
+            wsum2 += (ap + am) * g2;
+        }
     }
 
     float g1 = (wsum1 > 1e-5) ? sum1 / wsum1 : 0.0;
     float g2 = (wsum2 > 1e-5) ? sum2 / wsum2 : 0.0;
     float h = (1.0 + sharpness) * g1 - sharpness * g2;
-    return float4(h, t.x, t.y, saturate(c.w));
+    return float4(h, t.x, t.y, a0);
 }
 ]]
 
@@ -509,6 +825,10 @@ cbuffer constant0 : register(b0) {
     float height;       // 画像高さ
     float bg_mode;      // 0=背景色, 1=透明, 2=元画像に重ねる
     float pad3;
+    float cutoff_sigma; // カーネル半径（σ倍）
+    float pad4;
+    float pad5;
+    float pad6;
 };
 
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
@@ -537,56 +857,72 @@ float4 ps_fdog_lic_Su(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Targ
 
     float4 c = tex_dog.Sample(smp, uv);
     float a0 = saturate(c.w);
+    // 高速化: 完全透明画素は以降の計算をすべて省略する。
+    if (a0 <= 1e-4) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
     float2 t0 = c.yz;
-    float tl0 = length(t0);
-    t0 = (tl0 > 1e-6) ? t0 / tl0 : float2(1.0, 0.0);
+    float tl0 = dot(t0, t0);
+    t0 = (tl0 > 1e-12) ? t0 * rsqrt(tl0) : float2(1.0, 0.0);
 
     float sig_m = max(sigma_m, 0.05);
     float step_px = max(step_size, 0.05);
-    // 追跡ステップ数は 3σm の範囲を上限 48 ステップで打ち切る。
-    int nsteps = (int)min(ceil(3.0 * sig_m / step_px), 48.0);
+    float cutoff = clamp(cutoff_sigma, 1.5, 3.0);
+    // 追跡ステップ数は cutoff σm の範囲を上限 48 ステップで打ち切る。
+    int nsteps = (int)min(ceil(cutoff * sig_m / step_px), 48.0);
 
     float sum = c.x * a0;
     float wsum = a0;
 
+    // 高速化: LIC のガウス重みも乗算漸化式で更新し、ループ内の exp() を
+    // 排除する。rm = exp(-step^2/σm^2), dm = exp(-0.5 step^2/σm^2)。
+    // また step_uv をループ外で事前計算し、接線の正規化は rsqrt を使う。
+    float rm = exp(-(step_px * step_px) / (sig_m * sig_m));
+    float dm = exp(-0.5 * (step_px * step_px) / (sig_m * sig_m));
+    float2 step_uv = step_px * texel;
+
     // 正方向（break を含む動的ループなので SampleLevel を使う）
     float2 dir = t0;
     float2 p = uv;
+    float gw = 1.0;
+    float dw = dm;
     [loop]
     for (int k1 = 1; k1 <= nsteps; k1++) {
-        float s1 = (float)k1 * step_px;
-        float w1 = exp(-(s1 * s1) / (2.0 * sig_m * sig_m));
-        p += dir * (step_px * texel);
+        gw *= dw;
+        dw *= rm;
+        p += dir * step_uv;
         float4 d1 = tex_dog.SampleLevel(smp, p, 0);
         float2 t1 = d1.yz;
-        float tl1 = length(t1);
-        if (tl1 < 1e-6) { break; }
-        t1 = t1 / tl1;
+        float tl1 = dot(t1, t1);
+        if (tl1 < 1e-12) { break; }
+        t1 *= rsqrt(tl1);
         if (dot(t1, dir) < 0.0) { t1 = -t1; }
         dir = t1;
         float a1 = saturate(d1.w);
-        sum += d1.x * w1 * a1;
-        wsum += w1 * a1;
+        sum += d1.x * gw * a1;
+        wsum += gw * a1;
     }
 
     // 負方向
     dir = -t0;
     p = uv;
+    gw = 1.0;
+    dw = dm;
     [loop]
     for (int k2 = 1; k2 <= nsteps; k2++) {
-        float s2 = (float)k2 * step_px;
-        float w2 = exp(-(s2 * s2) / (2.0 * sig_m * sig_m));
-        p += dir * (step_px * texel);
+        gw *= dw;
+        dw *= rm;
+        p += dir * step_uv;
         float4 d2 = tex_dog.SampleLevel(smp, p, 0);
         float2 t2 = d2.yz;
-        float tl2 = length(t2);
-        if (tl2 < 1e-6) { break; }
-        t2 = t2 / tl2;
+        float tl2 = dot(t2, t2);
+        if (tl2 < 1e-12) { break; }
+        t2 *= rsqrt(tl2);
         if (dot(t2, dir) < 0.0) { t2 = -t2; }
         dir = t2;
         float a2 = saturate(d2.w);
-        sum += d2.x * w2 * a2;
-        wsum += w2 * a2;
+        sum += d2.x * gw * a2;
+        wsum += gw * a2;
     }
 
     float h = (wsum > 1e-5) ? sum / wsum : 0.0;
@@ -643,22 +979,37 @@ local k = math.max(k_ratio, 1.01)
 local sig_c = math.max(sigma_c, 0.05)
 local sig_m = math.max(sigma_m, 0.05)
 local step = math.max(step_size, 0.05)
+local cutoff = math.max(1.5, math.min(3.0, cutoff_sigma or 3.0))
+local fast = fast_linear and 1.0 or 0.0
+
+-- 高速化(オプション): 流れ場を 1/2 解像度で計算する。
+-- 出力バッファ st0/st1/etf を半分にし、σc も半分の画素単位へ換算する。
+-- Pass 3 は接線と α のみを出し、Pass 4 が接線を etf、輝度・α を
+-- フル解像度の src から読むので、線画本体の解像度は落ちない。
+local bw, bh = w, h
+local sig_c_eff = sig_c
+if half_st then
+    bw = math.max(1, math.floor((w + 1) / 2))
+    bh = math.max(1, math.floor((h + 1) / 2))
+    sig_c_eff = sig_c * 0.5
+end
 
 -- Pass 1: 3x3 Sobel で輝度勾配を求め、構造テンソル (E, F, G) を作る
-obj.clearbuffer(st0, w, h)
-obj.pixelshader("ps_fdog_st_Su", st0, { src_name }, { w, h, 0.0, 0.0 }, "copy", "clamp")
+obj.clearbuffer(st0, bw, bh)
+obj.pixelshader("ps_fdog_st_Su", st0, { src_name }, { bw, bh, 0.0, 0.0 }, "copy", "clamp")
 
 -- Pass 2: 構造テンソルを水平方向に σc で平滑化
-obj.clearbuffer(st1, w, h)
-obj.pixelshader("ps_fdog_st_blur_h_Su", st1, { st0 }, { sig_c, w, h, 0.0 }, "copy", "clamp")
+obj.clearbuffer(st1, bw, bh)
+obj.pixelshader("ps_fdog_st_blur_h_Su", st1, { st0 }, { sig_c_eff, bw, bh, 0.0, cutoff, fast, 0.0, 0.0 }, "copy", "clamp")
 
 -- Pass 3: 垂直方向に平滑化し、固有値から接線場 (tx, ty) を求める
-obj.clearbuffer(etf, w, h)
-obj.pixelshader("ps_fdog_st_blur_v_Su", etf, { st1, src_name }, { sig_c, w, h, 0.0 }, "copy", "clamp")
+obj.clearbuffer(etf, bw, bh)
+obj.pixelshader("ps_fdog_st_blur_v_Su", etf, { st1, src_name }, { sig_c_eff, bw, bh, 0.0, cutoff, fast, 0.0, 0.0 }, "copy", "clamp")
 
 -- Pass 4: 法線方向の 2 重ガウシアンで DoG 応答 H を求める
+-- 接線は etf、輝度・α はフル解像度の元画像から読む。
 obj.clearbuffer(dog, w, h)
-obj.pixelshader("ps_fdog_dog_Su", dog, { etf }, { sig_e, k, sharpness, w, h, 0.0, 0.0, 0.0 }, "copy", "clamp")
+obj.pixelshader("ps_fdog_dog_Su", dog, { etf, src_name }, { sig_e, k, sharpness, w, h, 0.0, 0.0, 0.0, cutoff, fast, 0.0, 0.0 }, "copy", "clamp")
 
 -- 線の色・背景色を 0..1 の RGB に分解
 local lr = math.floor(line_col / 65536) % 256 / 255.0
@@ -679,5 +1030,6 @@ local constants = {
     lr, lg, lb, 0.0,
     br, bg, bb, 0.0,
     w, h, bm, 0.0,
+    cutoff, 0.0, 0.0, 0.0,
 }
 obj.pixelshader("ps_fdog_lic_Su", "object", { dog, src_name }, constants, "copy", "clamp")
