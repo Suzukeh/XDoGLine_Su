@@ -1,0 +1,93 @@
+[
+  {
+    "id": "Suzuke.XDoGLine_Su",
+    "name": "XDoGLine_Su",
+    "type": "スクリプト",
+    "summary": "XDoG・FDoGによる線画・版画アニメーション効果",
+    "description": "https://raw.githubusercontent.com/Suzukeh/XDoGLine_Su/main/README.md",
+    "author": "Suzuke",
+    "repoURL": "https://github.com/Suzukeh/XDoGLine_Su",
+    "licenses": [
+      {
+        "type": "MIT",
+        "isCustom": false,
+        "copyrights": [
+          {
+            "years": "2026",
+            "holder": "Suzuke"
+          }
+        ],
+        "licenseBody": null
+      }
+    ],
+    "tags": [
+      "アニメーション効果",
+      "線画",
+      "XDoG",
+      "FDoG",
+      "加工"
+    ],
+    "dependencies": [],
+    "images": [],
+    "installer": {
+      "source": {
+        "direct": null,
+        "github": {
+          "owner": "Suzukeh",
+          "repo": "XDoGLine_Su",
+          "pattern": "^Suzuke\\.XDoGLine_Su\\.au2pkg\\.zip$"
+        }
+      },
+      "install": [
+        {
+          "action": "download"
+        },
+        {
+          "action": "extract"
+        },
+        {
+          "action": "copy",
+          "from": "{tmp}/Script/Suzuke.XDoGLine_Su/@XDoGLine_Su.anm2",
+          "to": "{scriptsDir}/Suzuke.XDoGLine_Su"
+        },
+        {
+          "action": "copy",
+          "from": "{tmp}/Script/Suzuke.XDoGLine_Su/README.md",
+          "to": "{scriptsDir}/Suzuke.XDoGLine_Su"
+        }
+      ],
+      "uninstall": [
+        {
+          "action": "delete",
+          "path": "{scriptsDir}/Suzuke.XDoGLine_Su/@XDoGLine_Su.anm2"
+        },
+        {
+          "action": "delete",
+          "path": "{scriptsDir}/Suzuke.XDoGLine_Su/README.md"
+        }
+      ]
+    },
+    "version": [
+      {
+        "version": "v1.0.0",
+        "release_date": "2026-12-21",
+        "file": [
+          {
+            "path": "{scriptsDir}/Suzuke.XDoGLine_Su/@XDoGLine_Su.anm2",
+            "XXH3_128": "025316dfe649911dc358d2991ba53d22"
+          }
+        ]
+      },
+      {
+        "version": "v1.1.0",
+        "release_date": "2026-12-21",
+        "file": [
+          {
+            "path": "{scriptsDir}/Suzuke.XDoGLine_Su/@XDoGLine_Su.anm2",
+            "XXH3_128": "5ac85510913a136466c430af5486d4c4"
+          }
+        ]
+      }
+    ]
+  }
+]

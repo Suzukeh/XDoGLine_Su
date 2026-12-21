@@ -1,4 +1,4 @@
-XDoGLine_Su v1.0.0
+XDoGLine_Su v1.1.0
 
 XDoG / FDoG による線画・版画アニメーション効果です。
 AviUtl2 の Script フォルダに @XDoGLine_Su.anm2 をインストールします。

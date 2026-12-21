@@ -27,7 +27,7 @@ EXPECTED_INI = (
     "[package]\n"
     "id=Suzuke.XDoGLine_Su\n"
     "name=XDoGLine_Su\n"
-    "information=XDoG・FDoG線画アニメーション効果 @XDoGLine_Su v1.0.0 by Suzuke\n"
+    "information=XDoG・FDoG線画アニメーション効果 @XDoGLine_Su v1.1.0 by Suzuke\n"
 )
 
 ENTRIES = [

@@ -75,6 +75,16 @@
           "XXH3_128": "025316dfe649911dc358d2991ba53d22"
         }
       ]
+    },
+    {
+      "version": "v1.1.0",
+      "release_date": "2026-12-21",
+      "file": [
+        {
+          "path": "{scriptsDir}/Suzuke.XDoGLine_Su/@XDoGLine_Su.anm2",
+          "XXH3_128": "5ac85510913a136466c430af5486d4c4"
+        }
+      ]
     }
   ]
 }

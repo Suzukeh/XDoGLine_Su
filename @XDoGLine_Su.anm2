@@ -1,5 +1,5 @@
 @XDoG
---information:XDoGLine_Su (XDoG) v1.0.0 by Suzuke
+--information:XDoGLine_Su (XDoG) v1.1.0 by Suzuke
 --label:加工\XDoGLine_Su
 --[[
     XDoG (Extended Difference of Gaussians) による線画・版画風フィルタ。
@@ -380,7 +380,7 @@ obj.pixelshader("ps_xdog_final_Su", "object", { blur_name, src_name }, constants
 
 
 @FDoG
---information:XDoGLine_Su (FDoG) v1.0.0 by Suzuke
+--information:XDoGLine_Su (FDoG) v1.1.0 by Suzuke
 --label:加工\XDoGLine_Su
 --[[
     FDoG (Flow-based Difference of Gaussians) による線画・版画風フィルタ。
